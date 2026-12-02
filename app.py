@@ -3,12 +3,12 @@ import sys
 from pathlib import Path
 import pymupdf as pdf
 from PySide6.QtCore import Qt, QRectF
-from PySide6.QtGui import QAction, QColor, QBrush, QPen, QPixmap, QImage
+from PySide6.QtGui import QAction, QColor, QBrush, QPen, QPixmap, QImage, QTextDocument, QFont, QPageSize, QPdfWriter
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
     QGraphicsRectItem, QGraphicsItem, QDockWidget, QPlainTextEdit,
     QWidget, QVBoxLayout, QLabel, QFileDialog, QMessageBox, QInputDialog,
-    QSpinBox, QToolBar
+    QSpinBox, QToolBar, QPushButton
 )
 
 
@@ -39,7 +39,7 @@ class Canvas(QGraphicsView):
         super().__init__(scene)
         self.owner = owner
         self.setBackgroundBrush(QBrush(QColor("#e4e9ef")))
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -65,6 +65,7 @@ class Editor(QMainWindow):
         self.scene.selectionChanged.connect(self.selection_changed)
         self.regions = []
         self.search_term = ""
+        self.revisions = {}
         self.make_toolbar()
         self.make_inspector()
         self.statusBar().showMessage("Open a PDF to get started.")
@@ -100,6 +101,7 @@ class Editor(QMainWindow):
         action("Find", self.find, "Ctrl+F")
         action("Highlight", self.highlight)
         action("Add note", self.note)
+        action("Export revised text", self.export_revised_text)
 
     def make_inspector(self):
         dock = QDockWidget("Text inspector", self)
@@ -110,8 +112,16 @@ class Editor(QMainWindow):
         layout.addWidget(self.info)
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
-        self.text.setPlaceholderText("Extracted text appears here.")
+        self.text.setPlaceholderText("Select a region to edit its draft text.")
         layout.addWidget(self.text)
+        self.apply_button = QPushButton("Apply text revision")
+        self.apply_button.setEnabled(False)
+        self.apply_button.clicked.connect(self.apply_revision)
+        layout.addWidget(self.apply_button)
+        hint = QLabel("Revisions are saved as review notes in the original layout. "
+                      "Export revised text creates a new, reflowed PDF.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         dock.setWidget(panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
 
@@ -148,6 +158,7 @@ class Editor(QMainWindow):
         self.source = Path(path).resolve()
         self.index = 0
         self.search_term = ""
+        self.revisions = {}
         self.dirty = False
         self.page_box.blockSignals(True)
         self.page_box.setMaximum(len(self.doc))
@@ -163,6 +174,8 @@ class Editor(QMainWindow):
         self.scene.clear()
         self.regions = []
         self.text.clear()
+        self.text.setReadOnly(True)
+        self.apply_button.setEnabled(False)
         self.info.setText("Select a dashed text region.")
         pix = page.get_pixmap(matrix=pdf.Matrix(self.scale, self.scale),
                               colorspace=pdf.csRGB, alpha=False)
@@ -181,6 +194,11 @@ class Editor(QMainWindow):
                               block[4], self)
                 item.pdf_rect = raw
                 item.block_number = block[5]
+                if (self.index, item.block_number) in self.revisions:
+                    pen = QPen(QColor("#159565"), 2)
+                    pen.setCosmetic(True)
+                    pen.setStyle(Qt.PenStyle.DashLine)
+                    item.setPen(pen)
                 self.scene.addItem(item)
                 self.regions.append(item)
         if self.search_term:
@@ -198,11 +216,78 @@ class Editor(QMainWindow):
     def selection_changed(self):
         item = self.selected()
         if item:
-            self.text.setPlainText(item.text.strip())
+            key = (self.index, item.block_number)
+            self.text.setReadOnly(False)
+            self.apply_button.setEnabled(True)
+            self.text.setPlainText(self.revisions.get(key, item.text.strip()))
             r = item.pdf_rect
             self.info.setText(f"Text region | {r.width:.1f} × {r.height:.1f} pt")
         else:
             self.text.clear()
+            self.text.setReadOnly(True)
+            self.apply_button.setEnabled(False)
+
+    def apply_revision(self):
+        item = self.selected()
+        if item is None:
+            return
+        key = (self.index, item.block_number)
+        revised = self.text.toPlainText()
+        if revised == self.revisions.get(key, item.text.strip()):
+            return
+        self.revisions[key] = revised
+        page = self.doc[self.index]
+        note = page.add_text_annot(
+            item.pdf_rect.tl, "Suggested text revision:\n" + (revised or "[delete text]"))
+        note.set_info(title="PDF Desk — text revision")
+        note.update()
+        self.dirty = True
+        block_number = item.block_number
+        self.render()
+        for region in self.regions:
+            if region.block_number == block_number:
+                region.setSelected(True)
+                break
+        self.statusBar().showMessage("Revision applied. Save As for review notes, or export revised text.", 8000)
+
+    def revised_text(self):
+        pages = []
+        for index, page in enumerate(self.doc):
+            paragraphs = [
+                self.revisions.get((index, block[5]), block[4].strip())
+                for block in page.get_text("blocks", sort=True)
+                if block[6] == 0 and block[4].strip()
+            ]
+            pages.append("\n\n".join(p for p in paragraphs if p.strip()))
+        return "\n\n".join(pages)
+
+    def export_revised_text(self):
+        if self.doc is None:
+            return
+        target, _ = QFileDialog.getSaveFileName(
+            self, "Export reflowed text draft",
+            str(self.source.with_name(self.source.stem+"-text-draft.pdf")),
+            "PDF (*.pdf)")
+        if not target:
+            return
+        target = Path(target)
+        if target.suffix.lower() != ".pdf":
+            target = target.with_suffix(".pdf")
+        if target.resolve() == self.source:
+            QMessageBox.warning(self, "Export", "Choose a different filename.")
+            return
+        try:
+            printer = QPdfWriter(str(target))
+            printer.setResolution(96)
+            printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+            doc = QTextDocument()
+            doc.setDefaultFont(QFont("Arial", 11))
+            doc.setPlainText("Revised text draft — reflowed from PDF\n\n" + self.revised_text())
+            doc.print_(printer)
+            del printer
+            self.statusBar().showMessage(f"Exported text draft: {target}", 8000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
 
     def selected(self):
         return next((i for i in self.scene.selectedItems() if isinstance(i, Region)), None)

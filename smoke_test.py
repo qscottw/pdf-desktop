@@ -3,10 +3,13 @@ import tempfile
 from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pymupdf as pdf
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 from app import Editor
 
 app = QApplication([])
+def fail_dialog(*args):
+    raise RuntimeError(str(args[2]))
+QMessageBox.warning = fail_dialog
 with tempfile.TemporaryDirectory() as d:
     source = Path(d) / "demo.pdf"
     target = Path(d) / "reviewed.pdf"
@@ -43,5 +46,23 @@ with tempfile.TemporaryDirectory() as d:
         assert len(doc) == 2
         assert len(list(doc[0].annots())) == 2
         assert "Sample document" in doc[0].get_text()
+    editor.regions[0].setSelected(True)
+    assert not editor.text.isReadOnly()
+    editor.text.setPlainText("Revised sample paragraph")
+    editor.apply_revision()
+    assert editor.text.toPlainText() == "Revised sample paragraph"
+    assert "Revised sample paragraph" in editor.revised_text()
+    assert len(list(editor.doc[0].annots())) == 3
+    draft = Path(d) / "draft.pdf"
+    QFileDialog.getSaveFileName = lambda *args, **kwargs: (str(draft), "PDF (*.pdf)")
+    editor.export_revised_text()
+    with pdf.open(str(draft)) as doc:
+        content = "\n".join(page.get_text() for page in doc)
+        assert "Revised sample paragraph" in content, content
+        assert "Page two" in content
+        assert "Revised text draft" in content
+        assert "Sample document for review" not in content
+    assert source.read_bytes() == original
+    editor.dirty = False
     editor.close()
-print("PASS: render, text regions, navigation, zoom, highlight, note, save as and original preservation")
+print("PASS: render, text regions, navigation, zoom, highlight, note, save as, text revisions, draft export and original preservation")
